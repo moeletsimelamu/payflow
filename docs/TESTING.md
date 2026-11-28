@@ -223,6 +223,40 @@ Later the same day, after the MFA work, the same test failed on the same laptop:
 
 The database had also grown to 112,000 payments with Postgres's default 128 MB `shared_buffers`. **Re-run the load test on a cool machine (or a dedicated box) before relying on the figures above.**
 
+Re-run on 2026-11-27, same laptop (processor at 72–110 % of base clock), all 2-minute runs failing on p95 only: throughput (≈11,900 of 12,000 sustained requests), errors (0–1 of 13,600) and dropped iterations passed every time.
+
+| Run | p95 | Median |
+|---|---|---|
+| Main stack, 145,000 payments in the database | 506 ms | 52 ms |
+| Same, 40 s instead of 2 min | 135 ms ✅ | 65 ms |
+| Fresh stack, empty database | 665 ms | 70 ms |
+| Fresh stack, API limited to 2 GC heaps | 803 ms | 60 ms |
+| Fresh stack, with runtime counters | 213 ms | 69 ms |
+| Fresh stack, `wal_init_zero = off` | 1.38 s | 135 ms |
+
+What the runs showed:
+
+- **Not the data.** An empty database fails the same way, so growth from earlier load tests is not the cause.
+- **Periodic stalls, not general slowness.** Latency is normal most of the time and stalls for 2–4 s every 16–18 s; the 20 req/s warm-up has none. Postgres logged no checkpoint during any stall, and limiting the API's garbage collector made it no better.
+- **Postgres is busy, but CPU is not the limit.** It uses 3.4–5.6 cores at 100 req/s; the stalls come from waiting on WAL flushes (below).
+- The one failed replay check (in two of the runs) was a `429` from the per-key quota at a minute boundary, not a duplicate: no payment was created twice.
+
+**Cause: the disk's sync rate, not the code.** Runtime counters from the API (`dotnet-counters` in a sidecar, 1 s resolution) show nothing wrong in the process during a stall: GC pauses 10–30 ms a second, an empty thread-pool queue, no request ever waiting for a pooled connection. What happens instead is that Postgres stops committing for a moment and in-flight requests pile up (20–36 active, 29–31 of the 32 connections busy). Sampling `pg_stat_activity` four times a second shows every stall starting the same way: one session in `IO:WalInitWrite` (creating the next 16 MB WAL segment) and the other 31 queued on `LWLock:WALWrite`; commits then trickle out on `IO:WalSync` until the queue drains.
+
+WAL flushes are the limit. `pg_stat_wal` counted about 98,000 WAL syncs for about 50,000 payments (request transactions plus the workers' batches), roughly two per payment, so 100 payments a second needs about 200 `fdatasync` calls a second. `pg_test_fsync` on the Postgres volume under Docker Desktop measured 750–1,080 syncs a second in one minute and 290 in the next: the virtual disk's speed swings 3–4×, which is why identical runs gave p95 from 73 ms (2026-11-24) to 1.4 s (2026-11-27). Turning off WAL zero-fill (`wal_init_zero = off`) did not help; neither did limiting the GC.
+
+So the 150 ms target cannot be verified on this laptop. Run the load test on Linux with a local SSD (or a cloud VM with provisioned IOPS), where `pg_test_fsync` reports thousands of syncs a second. If it still misses there, the levers are fewer synced commits per payment (for example `commit_delay` so concurrent commits share one flush), not CPU or memory.
+
+To load-test on a separate stack, so the scenarios' data is untouched, give it its own project name, subnet and ports (the values below are examples; pick free ports):
+
+```bash
+export PAYFLOW_SUBNET=172.31.251.0/24 PAYFLOW_DB_PORT=25432 PAYFLOW_REDIS_PORT=26379 PAYFLOW_API_PORT=28081 \
+       PAYFLOW_HTTPS_PORT=28443 PAYFLOW_SINK_PORT=28090 PAYFLOW_OTEL_UI_PORT=38888
+docker compose -p payflow-load up -d
+docker compose -p payflow-load --profile load run --rm k6
+docker compose -p payflow-load --profile load down -v   # removes that stack and its data only
+```
+
 With OpenTelemetry export on and 10 % trace sampling, p95 is 105 ms. Full sampling with export costs about 0.5 s at this rate (ARCHITECTURE.md §8).
 
 ## Coverage gates

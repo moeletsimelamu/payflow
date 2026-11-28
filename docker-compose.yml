@@ -90,7 +90,7 @@ services:
       # Optional: the admin's authenticator secret. Without it the admin sets one up at first sign-in.
       Seed__PlatformAdmin__TotpSecret: ${PAYFLOW_ADMIN_TOTP_SECRET:-}
       # Trust X-Forwarded-Proto/For only from the gateway's network.
-      ReverseProxy__TrustedNetworks__0: "172.31.250.0/24"
+      ReverseProxy__TrustedNetworks__0: "${PAYFLOW_SUBNET:-172.31.250.0/24}"
     ports:
       # Plain HTTP for health checks and debugging only; the dashboard API refuses non-HTTPS requests.
       - "127.0.0.1:${PAYFLOW_API_PORT:-8080}:8080"
@@ -170,7 +170,7 @@ networks:
   payflow:
     ipam:
       config:
-        - subnet: 172.31.250.0/24
+        - subnet: ${PAYFLOW_SUBNET:-172.31.250.0/24}
 
 volumes:
   pgdata:
