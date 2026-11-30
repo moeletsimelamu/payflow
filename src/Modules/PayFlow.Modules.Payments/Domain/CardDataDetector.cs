@@ -51,7 +51,9 @@ internal static partial class CardDataDetector
         return sum % 10 == 0;
     }
 
-    // Runs of 13–19 digits where single spaces or dashes may separate digits.
-    [GeneratedRegex(@"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 100)]
+    // Runs of 13–19 digits where single spaces or dashes may separate digits. The pattern is bounded
+    // and cannot backtrack catastrophically; the timeout is only a backstop. It is measured in wall-clock
+    // time, so it must leave room for a busy host: 100 ms timed out on a 16-digit string under load.
+    [GeneratedRegex(@"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex DigitRun();
 }
