@@ -78,11 +78,16 @@ public sealed class ArchitectureRules
         {
             foreach (var other in ModuleAssemblies.Where(a => a != module))
             {
-                // Every namespace and root-level type of the other module, except its Contracts.
+                // Every namespace and root-level type of the other module, except its Contracts. Only the
+                // module's own namespaces count: coverage on Linux rewrites each assembly and injects a
+                // tracker type in the same tooling namespace into all of them, which would otherwise make
+                // every module appear to depend on every other.
+                var name = other.GetName().Name!;
                 var forbidden = other.GetTypes()
-                    .Where(t => t.Namespace is not null && !IsCompilerGenerated(t))
+                    .Where(t => t.Namespace is not null && !IsCompilerGenerated(t)
+                        && (t.Namespace == name || t.Namespace.StartsWith(name + ".", StringComparison.Ordinal)))
                     .Select(t => t.Namespace!.EndsWith(".Contracts", StringComparison.Ordinal) ? null
-                        : t.Namespace == other.GetName().Name ? t.FullName : t.Namespace)
+                        : t.Namespace == name ? t.FullName : t.Namespace)
                     .OfType<string>()
                     .Distinct()
                     .ToArray();
@@ -102,7 +107,14 @@ public sealed class ArchitectureRules
     {
         // Phase 2 auth endpoints commit audit records through the shared context; from Phase 3 on,
         // business endpoints must call application services. This rule lists the allowed exceptions.
-        var allowed = new[] { "PayFlow.Modules.Identity.Endpoints.AuthEndpoints" };
+        // Sign-in, including its MFA step, is the same plumbing: it commits audit records and the
+        // last sign-in time alongside Identity's own stores.
+        var allowed = new[]
+        {
+            "PayFlow.Modules.Identity.Endpoints.AuthEndpoints",
+            "PayFlow.Modules.Identity.Endpoints.MfaEndpoints",
+            "PayFlow.Modules.Identity.Endpoints.SignInFlow",
+        };
         foreach (var module in ModuleAssemblies)
         {
             var offenders = Types.InAssembly(module).That().ResideInNamespaceContaining(".Endpoints")
