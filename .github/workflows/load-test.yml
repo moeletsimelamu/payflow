@@ -1,0 +1,107 @@
+name: load-test
+
+# The k6 load test (docs/TESTING.md, "Load test") on a GitHub-hosted Linux runner, started by hand:
+# Actions → load-test → Run workflow. It checks the performance target (REQUIREMENTS.md §5:
+# POST /v1/payments p95 < 150 ms at 100 req/s sustained) away from Docker Desktop, whose virtual
+# disk could not sustain the WAL flushes the target needs. The job fails when a k6 threshold fails.
+on:
+  workflow_dispatch:
+    inputs:
+      rate:
+        description: Sustained payments per second
+        default: "100"
+        required: true
+      duration:
+        description: Length of the sustained phase (k6 duration, e.g. 2m or 90s)
+        default: "2m"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: load-test
+  cancel-in-progress: false
+
+jobs:
+  k6:
+    name: k6 (POST /v1/payments)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RATE: ${{ inputs.rate }}
+      DURATION: ${{ inputs.duration }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check inputs
+        run: |
+          [[ "$RATE" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "::error::rate must be a whole number from 1 to 9999"; exit 1; }
+          [[ "$DURATION" =~ ^([0-9]+h)?([0-9]+m)?([0-9]+s)?$ && -n "$DURATION" ]] || { echo "::error::duration must look like 2m, 90s or 1m30s"; exit 1; }
+
+      # Throwaway values for this run only: masked in the log, never stored, gone with the runner.
+      - name: Generate secrets
+        run: |
+          migrator=$(openssl rand -hex 24); app=$(openssl rand -hex 24); redis=$(openssl rand -hex 24)
+          admin=$(openssl rand -hex 24); pepper=$(openssl rand -base64 32); master=$(openssl rand -base64 32)
+          totp=$(python3 -c 'import base64,os; print(base64.b32encode(os.urandom(20)).decode())')
+          for v in "$migrator" "$app" "$redis" "$admin" "$pepper" "$master" "$totp"; do echo "::add-mask::$v"; done
+          cat > .env <<EOF
+          POSTGRES_MIGRATOR_PASSWORD=$migrator
+          POSTGRES_APP_PASSWORD=$app
+          REDIS_PASSWORD=$redis
+          PAYFLOW_ADMIN_EMAIL=admin@payflow.test
+          PAYFLOW_ADMIN_PASSWORD=$admin
+          PAYFLOW_ADMIN_TOTP_SECRET=$totp
+          API_KEY_PEPPER=$pepper
+          PAYFLOW_MASTER_KEY=$master
+          EOF
+
+      - name: Start the stack
+        run: |
+          docker compose up -d --build
+          for _ in $(seq 1 60); do
+            curl -sf -o /dev/null http://127.0.0.1:8080/health/ready && exit 0
+            sleep 5
+          done
+          echo "::error::The API did not become ready in 5 minutes"
+          docker compose ps
+          docker compose logs --tail 100 api migrate
+          exit 1
+
+      # The 2026-11-27 diagnosis (docs/TESTING.md) traced failures to the disk's sync rate, so record
+      # what this runner offers next to the result.
+      - name: Runner capacity
+        run: |
+          {
+            echo "### Runner"
+            echo "- CPUs: $(nproc); memory: $(free -g | awk '/Mem:/ {print $2}') GB"
+            echo "- Postgres volume, \`pg_test_fsync\` (fdatasync, 3 s):"
+            docker compose exec -T postgres sh -c 'pg_test_fsync -s 3 -f /var/lib/postgresql/data/fsync-probe.tmp; rm -f /var/lib/postgresql/data/fsync-probe.tmp' \
+              | awk '$1 == "fdatasync" { print "  - " $2 " " $3 " (" $4 " " $5 ")" }'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run k6
+        run: |
+          set -o pipefail
+          docker compose --profile load run --rm -e RATE -e DURATION k6 2>&1 \
+            | grep -vE '^(running \(|(warmup|sustained|default) +\[)' | tee k6.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          [ -f k6.txt ] || exit 0
+          {
+            echo "### k6: $RATE req/s for $DURATION"
+            echo '```'
+            sed -n '/THRESHOLDS/,/EXECUTION/p' k6.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: API log on failure
+        if: failure()
+        run: docker compose logs --tail 200 api
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose --profile load down -v

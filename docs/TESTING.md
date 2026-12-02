@@ -247,6 +247,8 @@ WAL flushes are the limit. `pg_stat_wal` counted about 98,000 WAL syncs for abou
 
 So the 150 ms target cannot be verified on this laptop. Run the load test on Linux with a local SSD (or a cloud VM with provisioned IOPS), where `pg_test_fsync` reports thousands of syncs a second. If it still misses there, the levers are fewer synced commits per payment (for example `commit_delay` so concurrent commits share one flush), not CPU or memory.
 
+**On a GitHub runner.** `.github/workflows/load-test.yml` runs the same test on a GitHub-hosted Linux runner: Actions → *load-test* → *Run workflow*, with the rate and sustained duration as inputs (defaults 100 req/s, 2 min). It generates throwaway secrets for the run (masked in the log, never stored), builds and starts the Compose stack, records the runner's CPU count and the Postgres volume's `pg_test_fsync` rate in the job summary next to the k6 thresholds, and fails when a threshold fails. GitHub offers *Run workflow* only for workflows on the default branch, so it is available once this is merged into `main`. Hosted runners have 4 vCPUs, a third of the laptop's 12, so there CPU rather than the disk may set the limit; the summary shows which.
+
 To load-test on a separate stack, so the scenarios' data is untouched, give it its own project name, subnet and ports (the values below are examples; pick free ports):
 
 ```bash
