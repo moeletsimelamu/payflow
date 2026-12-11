@@ -1,27 +1,68 @@
-# PayFlow local environment: database, cache, migration job, API, Angular dashboard, HTTPS
-# gateway and a demo webhook receiver.
+# PayFlow: database, cache, secrets and migration jobs, API, Angular dashboard, HTTPS gateway and a
+# demo webhook receiver. From a fresh clone, with nothing to configure:
 #
-#   cp .env.example .env     # then replace every change-me value
-#   docker compose up --build
+#   docker compose up --build -d
+#   docker compose run --rm secrets show       # the PlatformAdmin's sign-in details
+#   docker compose run --rm seed-demo          # optional: a demo merchant with activity
 #
 # Dashboard:     https://localhost:8443         (local CA: trust it or accept the browser warning)
 # Dashboard API: https://localhost:8443/api     (curl -k, or --cacert with Caddy's root.crt)
 # Merchant API:  https://localhost:8443/v1
 # Webhook sink:  http://localhost:8090      (register http://webhook-sink:8080/webhooks as an endpoint)
-# All ports are bound to 127.0.0.1 only.
+# All ports are bound to 127.0.0.1 only. Secrets are generated on first start into the `secrets`
+# volume; values in .env (optional, see .env.example) take precedence. docs/DEPLOYMENT.md has details.
 
 name: payflow
 
+x-hardened: &hardened
+  security_opt: ["no-new-privileges:true"]
+
+x-locked-down: &locked-down
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  read_only: true
+  tmpfs: ["/tmp:size=64m"]
+
 services:
+  # One-shot job, run before everything else on every start: generates missing secrets (first start)
+  # and writes the files the other services read. `docker compose run --rm secrets show` prints the
+  # PlatformAdmin's sign-in details.
+  secrets:
+    image: alpine:3.22
+    entrypoint: ["/bin/sh", "/payflow/secrets.sh"]
+    command: ["init"]
+    environment:
+      # Optional overrides from .env; empty means "keep the stored value, or generate one".
+      POSTGRES_MIGRATOR_PASSWORD: ${POSTGRES_MIGRATOR_PASSWORD:-}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      API_KEY_PEPPER: ${API_KEY_PEPPER:-}
+      PAYFLOW_MASTER_KEY: ${PAYFLOW_MASTER_KEY:-}
+      PAYFLOW_ADMIN_EMAIL: ${PAYFLOW_ADMIN_EMAIL:-}
+      PAYFLOW_ADMIN_PASSWORD: ${PAYFLOW_ADMIN_PASSWORD:-}
+      PAYFLOW_ADMIN_TOTP_SECRET: ${PAYFLOW_ADMIN_TOTP_SECRET:-}
+      PAYFLOW_DB_POOL_SIZE: ${PAYFLOW_DB_POOL_SIZE:-32}
+      PAYFLOW_HTTPS_PORT: ${PAYFLOW_HTTPS_PORT:-8443}
+    volumes:
+      - ./deploy/secrets/secrets.sh:/payflow/secrets.sh:ro
+      - secrets:/secrets
+    network_mode: none
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    restart: "no"
+
   postgres:
     image: postgres:17-alpine
+    <<: *hardened
     environment:
       POSTGRES_DB: payflow
       POSTGRES_USER: payflow_migrator
-      POSTGRES_PASSWORD: ${POSTGRES_MIGRATOR_PASSWORD:?Set POSTGRES_MIGRATOR_PASSWORD in .env}
-      PAYFLOW_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .env}
+      POSTGRES_PASSWORD_FILE: /run/payflow-secrets/postgres_migrator_password
+      PAYFLOW_APP_PASSWORD_FILE: /run/payflow-secrets/postgres_app_password
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - secrets:/run/payflow-secrets:ro
       - ./deploy/postgres/init:/docker-entrypoint-initdb.d:ro
       - ./deploy/postgres/sql:/payflow-sql:ro
     ports:
@@ -32,21 +73,29 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   redis:
     image: redis:7.4-alpine
-    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}", "--save", "", "--appendonly", "no"]
-    environment:
-      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    <<: *hardened
+    # The password is in a config file from the secrets volume, so it is not in the process list.
+    command: ["redis-server", "/run/payflow-secrets/redis/redis.conf", "--save", "", "--appendonly", "no"]
+    volumes:
+      - secrets:/run/payflow-secrets:ro
     ports:
       - "127.0.0.1:${PAYFLOW_REDIS_PORT:-6379}:6379"
     networks: [payflow]
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$(cat /run/payflow-secrets/redis_password) redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 20
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   # One-shot job: applies EF Core migrations with the DDL-capable role, then exits.
@@ -55,12 +104,12 @@ services:
       context: .
       dockerfile: src/PayFlow.Api/Dockerfile
     image: payflow-api:local
+    <<: *locked-down
     command: ["--migrate"]
     environment:
-      ConnectionStrings__PayFlow: "Host=postgres;Database=payflow;Username=payflow_migrator;Password=${POSTGRES_MIGRATOR_PASSWORD};GSS Encryption Mode=Disable"
-      ConnectionStrings__Redis: "redis:6379,password=${REDIS_PASSWORD}"
-      Security__ApiKeys__Pepper: ${API_KEY_PEPPER:?Set API_KEY_PEPPER in .env}
-      Security__MasterKey: ${PAYFLOW_MASTER_KEY:?Set PAYFLOW_MASTER_KEY in .env}
+      PAYFLOW_SECRETS_DIR: /run/payflow-secrets/migrate
+    volumes:
+      - secrets:/run/payflow-secrets:ro
     networks: [payflow]
     depends_on:
       postgres:
@@ -69,14 +118,11 @@ services:
 
   api:
     image: payflow-api:local
+    <<: *locked-down
     environment:
       ASPNETCORE_ENVIRONMENT: Production
-      # Pool capped well below Postgres's max_connections (100): Npgsql's default of 100 lets one API
-      # instance take every slot under load ("too many clients"). 32 sustains 100 req/s (tests/load).
-      ConnectionStrings__PayFlow: "Host=postgres;Database=payflow;Username=payflow_app;Password=${POSTGRES_APP_PASSWORD};GSS Encryption Mode=Disable;Maximum Pool Size=32"
-      ConnectionStrings__Redis: "redis:6379,password=${REDIS_PASSWORD}"
-      Security__ApiKeys__Pepper: ${API_KEY_PEPPER}
-      Security__MasterKey: ${PAYFLOW_MASTER_KEY}
+      # Connection strings, keys and the first PlatformAdmin come from these files (deploy/secrets).
+      PAYFLOW_SECRETS_DIR: /run/payflow-secrets/api
       # Local demo only: lets the API deliver to the webhook-sink container over plain HTTP on the
       # private Compose network. Never enable these in production: they turn the SSRF guard off.
       Webhooks__AllowHttp: "true"
@@ -85,12 +131,10 @@ services:
       OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT:-}
       # Share of request traces kept when exporting (1 = all; 0.1 keeps tracing cheap under load).
       Telemetry__TraceSampleRatio: ${PAYFLOW_TRACE_SAMPLE_RATIO:-1}
-      Seed__PlatformAdmin__Email: ${PAYFLOW_ADMIN_EMAIL:?Set PAYFLOW_ADMIN_EMAIL in .env}
-      Seed__PlatformAdmin__Password: ${PAYFLOW_ADMIN_PASSWORD:?Set PAYFLOW_ADMIN_PASSWORD in .env}
-      # Optional: the admin's authenticator secret. Without it the admin sets one up at first sign-in.
-      Seed__PlatformAdmin__TotpSecret: ${PAYFLOW_ADMIN_TOTP_SECRET:-}
       # Trust X-Forwarded-Proto/For only from the gateway's network.
       ReverseProxy__TrustedNetworks__0: "${PAYFLOW_SUBNET:-172.31.250.0/24}"
+    volumes:
+      - secrets:/run/payflow-secrets:ro
     ports:
       # Plain HTTP for health checks and debugging only; the dashboard API refuses non-HTTPS requests.
       - "127.0.0.1:${PAYFLOW_API_PORT:-8080}:8080"
@@ -108,6 +152,7 @@ services:
       context: .
       dockerfile: tools/webhook-sink/Dockerfile
     image: payflow-webhook-sink:local
+    <<: *locked-down
     ports:
       - "127.0.0.1:${PAYFLOW_SINK_PORT:-8090}:8080"
     networks: [payflow]
@@ -118,43 +163,14 @@ services:
     build:
       context: ./web/payflow-dashboard
     image: payflow-web:local
+    <<: *locked-down
     networks: [payflow]
     restart: unless-stopped
-
-  # Trace and metrics viewer (OTLP receiver + UI), on demand. Set PAYFLOW_OTLP_ENDPOINT to
-  # http://otel-dashboard:18889 in .env, then: docker compose --profile observability up -d
-  # UI: http://localhost:18888 (the sign-in link with its one-time token is in this container's log).
-  otel-dashboard:
-    image: mcr.microsoft.com/dotnet/aspire-dashboard:13.0
-    profiles: [observability]
-    ports:
-      - "127.0.0.1:${PAYFLOW_OTEL_UI_PORT:-18888}:18888"
-    networks: [payflow]
-    restart: unless-stopped
-
-  # Load test for POST /v1/payments (tests/load), run on demand:
-  #   docker compose --profile load run --rm k6
-  # It shares the gateway's network namespace, so https://localhost is Caddy. TLS is verified against
-  # Caddy's local CA: the public chain is read from Caddy's admin API (127.0.0.1:2019 in that
-  # namespace), so the CA's private key in caddy_data is never mounted here.
-  k6:
-    image: grafana/k6:1.3.0
-    profiles: [load]
-    network_mode: "service:gateway"
-    volumes:
-      - ./tests/load:/scripts:ro
-    environment:
-      PAYFLOW_ADMIN_EMAIL: ${PAYFLOW_ADMIN_EMAIL}
-      PAYFLOW_ADMIN_PASSWORD: ${PAYFLOW_ADMIN_PASSWORD}
-      PAYFLOW_ADMIN_TOTP_SECRET: ${PAYFLOW_ADMIN_TOTP_SECRET:-}
-    entrypoint: ["/bin/sh", "-c"]
-    command: ["wget -qO /tmp/payflow-ca.pem http://127.0.0.1:2019/pki/ca/local/certificates && SSL_CERT_FILE=/tmp/payflow-ca.pem exec k6 run /scripts/payments.js"]
-    depends_on:
-      - gateway
 
   # TLS-terminating gateway (Caddy, local CA): /api, /v1, /health → api; everything else → web.
   gateway:
     image: caddy:2.10-alpine
+    <<: *hardened
     volumes:
       - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
@@ -166,6 +182,65 @@ services:
       - web
     restart: unless-stopped
 
+  # Optional demo data, on demand: docker compose run --rm seed-demo (docs/DEPLOYMENT.md).
+  # Creates a demo merchant with an owner, an API key, payments, refunds, webhook deliveries to the
+  # sink, a paid settlement and a reconciliation run, through the public APIs like a real client.
+  seed-demo:
+    build:
+      context: .
+      dockerfile: tools/demo-seed/Dockerfile
+    image: payflow-demo-seed:local
+    profiles: [demo]
+    <<: *locked-down
+    environment:
+      PAYFLOW_SECRETS: /run/payflow-secrets
+      # Only for the URLs in its summary.
+      PAYFLOW_HTTPS_PORT: ${PAYFLOW_HTTPS_PORT:-8443}
+      PAYFLOW_SINK_PORT: ${PAYFLOW_SINK_PORT:-8090}
+    volumes:
+      - secrets:/run/payflow-secrets:ro
+    network_mode: "service:gateway"
+    depends_on:
+      - gateway
+      - webhook-sink
+
+  # Trace and metrics viewer (OTLP receiver + UI), on demand. Set PAYFLOW_OTLP_ENDPOINT to
+  # http://otel-dashboard:18889 in .env, then: docker compose --profile observability up -d
+  # UI: http://localhost:18888 (the sign-in link with its one-time token is in this container's log).
+  otel-dashboard:
+    image: mcr.microsoft.com/dotnet/aspire-dashboard:13.0
+    profiles: [observability]
+    <<: *hardened
+    ports:
+      - "127.0.0.1:${PAYFLOW_OTEL_UI_PORT:-18888}:18888"
+    networks: [payflow]
+    restart: unless-stopped
+
+  # Load test for POST /v1/payments (tests/load), run on demand:
+  #   docker compose --profile load run --rm k6
+  # It shares the gateway's network namespace, so https://localhost is Caddy. TLS is verified against
+  # Caddy's local CA: the public chain is read from Caddy's admin API (127.0.0.1:2019 in that
+  # namespace), so the CA's private key in caddy_data is never mounted here. The admin's sign-in
+  # details are read from the secrets volume.
+  k6:
+    image: grafana/k6:1.3.0
+    profiles: [load]
+    <<: *hardened
+    network_mode: "service:gateway"
+    volumes:
+      - ./tests/load:/scripts:ro
+      - secrets:/run/payflow-secrets:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        export PAYFLOW_ADMIN_EMAIL="$$(cat /run/payflow-secrets/admin_email)"
+        PAYFLOW_ADMIN_PASSWORD="$$(cat /run/payflow-secrets/admin_password)"
+        PAYFLOW_ADMIN_TOTP_SECRET="$$(cat /run/payflow-secrets/admin_totp_secret)" &&
+        wget -qO /tmp/payflow-ca.pem http://127.0.0.1:2019/pki/ca/local/certificates &&
+        SSL_CERT_FILE=/tmp/payflow-ca.pem exec k6 run /scripts/payments.js
+    depends_on:
+      - gateway
+
 networks:
   payflow:
     ipam:
@@ -175,3 +250,6 @@ networks:
 volumes:
   pgdata:
   caddy_data:
+  # Generated secrets (deploy/secrets/secrets.sh). Back it up with the database: losing it loses the
+  # master key that encrypts webhook secrets and the cookie key ring.
+  secrets:
