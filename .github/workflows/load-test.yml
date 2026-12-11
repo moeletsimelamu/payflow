@@ -39,24 +39,8 @@ jobs:
           [[ "$RATE" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "::error::rate must be a whole number from 1 to 9999"; exit 1; }
           [[ "$DURATION" =~ ^([0-9]+h)?([0-9]+m)?([0-9]+s)?$ && -n "$DURATION" ]] || { echo "::error::duration must look like 2m, 90s or 1m30s"; exit 1; }
 
-      # Throwaway values for this run only: masked in the log, never stored, gone with the runner.
-      - name: Generate secrets
-        run: |
-          migrator=$(openssl rand -hex 24); app=$(openssl rand -hex 24); redis=$(openssl rand -hex 24)
-          admin=$(openssl rand -hex 24); pepper=$(openssl rand -base64 32); master=$(openssl rand -base64 32)
-          totp=$(python3 -c 'import base64,os; print(base64.b32encode(os.urandom(20)).decode())')
-          for v in "$migrator" "$app" "$redis" "$admin" "$pepper" "$master" "$totp"; do echo "::add-mask::$v"; done
-          cat > .env <<EOF
-          POSTGRES_MIGRATOR_PASSWORD=$migrator
-          POSTGRES_APP_PASSWORD=$app
-          REDIS_PASSWORD=$redis
-          PAYFLOW_ADMIN_EMAIL=admin@payflow.test
-          PAYFLOW_ADMIN_PASSWORD=$admin
-          PAYFLOW_ADMIN_TOTP_SECRET=$totp
-          API_KEY_PEPPER=$pepper
-          PAYFLOW_MASTER_KEY=$master
-          EOF
-
+      # No .env: the stack generates throwaway secrets into its volume (deploy/secrets/secrets.sh),
+      # which never reach the log and go with the runner. k6 reads the admin's from that volume.
       - name: Start the stack
         run: |
           docker compose up -d --build

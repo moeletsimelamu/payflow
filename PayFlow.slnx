@@ -24,6 +24,9 @@
     <Project Path="tests/PayFlow.UnitTests/PayFlow.UnitTests.csproj" />
   </Folder>
   <Folder Name="/tools/" />
+  <Folder Name="/tools/demo-seed/">
+    <Project Path="tools/demo-seed/PayFlow.DemoSeed.csproj" />
+  </Folder>
   <Folder Name="/tools/webhook-sink/">
     <Project Path="tools/webhook-sink/PayFlow.WebhookSink.csproj" />
   </Folder>

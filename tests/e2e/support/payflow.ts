@@ -1,4 +1,5 @@
 import { APIRequestContext, APIResponse, Page, expect, request } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -14,22 +15,44 @@ function fromDotEnv(key: string): string | undefined {
   return lines.find((l) => l.startsWith(`${key}=`))?.slice(key.length + 1).trim() || undefined;
 }
 
+/** One secret from the stack's `secrets` volume (deploy/secrets/secrets.sh), read through Compose. */
+function fromSecretsVolume(name: string): string | undefined {
+  try {
+    const value = execFileSync('docker', ['compose', 'run', '--rm', '-T', 'secrets', 'get', name], {
+      cwd: resolve(__dirname, '../../..'),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return value.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+let cachedAdmin: { email: string; password: string; totpSecret: string } | undefined;
+
 /**
- * The platform admin the stack was seeded with. CI passes PAYFLOW_E2E_ADMIN_EMAIL/PASSWORD;
- * locally they are read from the repository's .env (PAYFLOW_ADMIN_EMAIL/PASSWORD), the same values
- * docker compose used to seed the admin.
+ * The platform admin the stack was seeded with: PAYFLOW_E2E_ADMIN_EMAIL/PASSWORD/TOTP_SECRET if set,
+ * else the repository's .env (PAYFLOW_ADMIN_*), else the values the stack generated on first start,
+ * read from its secrets volume with `docker compose run --rm secrets get`.
  */
 export function adminCredentials(): { email: string; password: string; totpSecret: string } {
-  const email = process.env['PAYFLOW_E2E_ADMIN_EMAIL'] ?? fromDotEnv('PAYFLOW_ADMIN_EMAIL');
-  const password = process.env['PAYFLOW_E2E_ADMIN_PASSWORD'] ?? fromDotEnv('PAYFLOW_ADMIN_PASSWORD');
+  if (cachedAdmin) {
+    return cachedAdmin;
+  }
+  const pick = (e2e: string, dotEnv: string, secret: string) =>
+    process.env[e2e] ?? fromDotEnv(dotEnv) ?? fromSecretsVolume(secret);
+  const email = pick('PAYFLOW_E2E_ADMIN_EMAIL', 'PAYFLOW_ADMIN_EMAIL', 'admin_email');
+  const password = pick('PAYFLOW_E2E_ADMIN_PASSWORD', 'PAYFLOW_ADMIN_PASSWORD', 'admin_password');
   // Platform admins need an authenticator code (SECURITY.md, SEC-2): the seeded admin's secret.
-  const totpSecret = process.env['PAYFLOW_E2E_ADMIN_TOTP_SECRET'] ?? fromDotEnv('PAYFLOW_ADMIN_TOTP_SECRET');
+  const totpSecret = pick('PAYFLOW_E2E_ADMIN_TOTP_SECRET', 'PAYFLOW_ADMIN_TOTP_SECRET', 'admin_totp_secret');
   if (!email || !password || !totpSecret) {
     throw new Error(
-      'Set PAYFLOW_E2E_ADMIN_EMAIL, PAYFLOW_E2E_ADMIN_PASSWORD and PAYFLOW_E2E_ADMIN_TOTP_SECRET, or PAYFLOW_ADMIN_EMAIL / PAYFLOW_ADMIN_PASSWORD / PAYFLOW_ADMIN_TOTP_SECRET in .env.',
+      'No admin credentials: set PAYFLOW_E2E_ADMIN_EMAIL, PAYFLOW_E2E_ADMIN_PASSWORD and PAYFLOW_E2E_ADMIN_TOTP_SECRET, or start the stack (docker compose up) so they can be read from its secrets volume.',
     );
   }
-  return { email, password, totpSecret };
+  cachedAdmin = { email, password, totpSecret };
+  return cachedAdmin;
 }
 
 /**

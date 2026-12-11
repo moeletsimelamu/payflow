@@ -146,7 +146,7 @@ export function setup() {
   const adminEmail = __ENV.PAYFLOW_ADMIN_EMAIL;
   const adminPassword = __ENV.PAYFLOW_ADMIN_PASSWORD;
   if (!adminEmail || !adminPassword) {
-    fail('Set PAYFLOW_ADMIN_EMAIL and PAYFLOW_ADMIN_PASSWORD (docker compose passes them from .env).');
+    fail('Set PAYFLOW_ADMIN_EMAIL and PAYFLOW_ADMIN_PASSWORD (docker compose passes them from the secrets volume).');
   }
   const admin = signIn(adminEmail, adminPassword, __ENV.PAYFLOW_ADMIN_TOTP_SECRET);
   const run = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;

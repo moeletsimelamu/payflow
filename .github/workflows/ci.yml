@@ -103,3 +103,7 @@ jobs:
         run: docker build -f src/PayFlow.Api/Dockerfile -t payflow-api:ci .
       - name: Dashboard image
         run: docker build -t payflow-web:ci web/payflow-dashboard
+      - name: Tool images (webhook sink, demo seed)
+        run: |
+          docker build -f tools/webhook-sink/Dockerfile -t payflow-webhook-sink:ci .
+          docker build -f tools/demo-seed/Dockerfile -t payflow-demo-seed:ci .

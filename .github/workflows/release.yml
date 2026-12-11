@@ -1,0 +1,146 @@
+name: release
+
+# A release is a version tag:  git tag -a v1.0.0 -m "PayFlow 1.0.0" && git push origin v1.0.0
+# It proves the tagged commit starts from nothing on a clean Linux machine (no .env: secrets are
+# generated, the demo is seeded through the public APIs), then publishes the images to GitHub
+# Container Registry and creates the GitHub Release with notes from the merged pull requests.
+# docs/DEPLOYMENT.md, "Releases".
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    name: Fresh start and demo seed
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Start the stack (no .env)
+        run: |
+          test ! -e .env
+          docker compose up -d --build
+          for _ in $(seq 1 60); do
+            curl -sf -o /dev/null http://127.0.0.1:8080/health/ready && exit 0
+            sleep 5
+          done
+          echo "::error::The API did not become ready in 5 minutes"
+          docker compose ps
+          docker compose logs --tail 100 secrets migrate api
+          exit 1
+
+      # The seed prints the demo owner's password and API key: throwaway values on a throwaway
+      # runner, but kept out of the public log all the same.
+      - name: Seed the demo
+        run: |
+          set -o pipefail
+          docker compose --profile demo run --rm seed-demo > seed.txt 2>&1 || { grep -E '^(- |Demo seed failed)' seed.txt; exit 1; }
+          grep -E '^- ' seed.txt
+          grep -qE '^Demo ready' seed.txt
+
+      - name: Check the dashboard is served over HTTPS
+        run: |
+          docker compose cp gateway:/data/caddy/pki/authorities/local/root.crt caddy-root.crt
+          curl -sf --cacert caddy-root.crt https://localhost:8443/ | grep -q '<pf-root'
+          curl -sf --cacert caddy-root.crt https://localhost:8443/health/ready
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --tail 200 api webhook-sink
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose --profile demo down -v
+
+  images:
+    name: Publish ${{ matrix.image }}
+    needs: smoke
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - image: payflow-api
+            context: .
+            dockerfile: src/PayFlow.Api/Dockerfile
+          - image: payflow-web
+            context: web/payflow-dashboard
+            dockerfile: web/payflow-dashboard/Dockerfile
+          - image: payflow-webhook-sink
+            context: .
+            dockerfile: tools/webhook-sink/Dockerfile
+          - image: payflow-demo-seed
+            context: .
+            dockerfile: tools/demo-seed/Dockerfile
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=long
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true
+
+  release:
+    name: GitHub Release
+    needs: images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          version=${TAG#v}
+          prerelease=""
+          [[ "$version" == *-* ]] && prerelease="--prerelease"
+          {
+            echo "## Images"
+            echo
+            for image in payflow-api payflow-web payflow-webhook-sink payflow-demo-seed; do
+              echo "- \`ghcr.io/${OWNER,,}/$image:$version\`"
+            done
+            echo
+            echo "## Run it"
+            echo
+            echo '```sh'
+            echo "git clone --branch $TAG https://github.com/${GITHUB_REPOSITORY}.git && cd ${GITHUB_REPOSITORY#*/}"
+            echo 'docker compose up --build -d'
+            echo 'docker compose run --rm secrets show'
+            echo 'docker compose run --rm seed-demo'
+            echo '```'
+            echo
+            echo "See docs/DEPLOYMENT.md."
+          } > notes.md
+          gh release create "$TAG" --verify-tag --title "PayFlow $version" --notes-file notes.md --generate-notes $prerelease

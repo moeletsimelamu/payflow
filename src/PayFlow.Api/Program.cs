@@ -16,6 +16,14 @@ using Serilog;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Secrets as files, one per configuration key with "__" for ":" (ConnectionStrings__PayFlow, ...),
+// written by the Compose `secrets` job (docs/DEPLOYMENT.md). They override environment variables, so
+// no secret needs to be in the container's environment.
+if (builder.Configuration["PAYFLOW_SECRETS_DIR"] is { Length: > 0 } secretsDirectory)
+{
+    builder.Configuration.AddKeyPerFile(secretsDirectory, optional: false);
+}
+
 builder.Host.UseSerilog(LoggingSetup.ConfigureSerilog);
 
 builder.Services
