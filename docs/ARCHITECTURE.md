@@ -1,7 +1,7 @@
 # PayFlow — Architecture
 
-Status: **Phase 1 draft — awaiting approval.** Related: [REQUIREMENTS.md](REQUIREMENTS.md),
-[DATABASE.md](DATABASE.md), [PAYMENT_LIFECYCLE.md](PAYMENT_LIFECYCLE.md), [ROADMAP.md](ROADMAP.md).
+Status: **Approved 2026-11-12; kept current through Phase 10.** Related: [REQUIREMENTS.md](REQUIREMENTS.md),
+[DATABASE.md](DATABASE.md), [PAYMENT_LIFECYCLE.md](PAYMENT_LIFECYCLE.md), [DEPLOYMENT.md](DEPLOYMENT.md), [ROADMAP.md](ROADMAP.md).
 
 ## 1. Architectural style
 
@@ -202,13 +202,47 @@ All workers are `BackgroundService`s inside the API host, safe to run on multipl
 
 ## 9. Deployment topology (Docker Compose)
 
+Operating it (first start, secrets, backups, releases): [DEPLOYMENT.md](DEPLOYMENT.md).
+
+```mermaid
+flowchart LR
+    Browser -- "HTTPS :8443" --> GW
+    Server[Merchant server] -- "HTTPS :8443 /v1" --> GW
+    subgraph Compose["Compose network (one subnet; ports bound to 127.0.0.1)"]
+        GW[gateway<br/>Caddy, local CA]
+        WEB[web<br/>nginx-unprivileged]
+        API[api<br/>chiseled .NET, read-only]
+        MIG[migrate<br/>one-shot]
+        SEC[secrets<br/>one-shot, no network]
+        PG[(postgres)]
+        RD[(redis)]
+        SINK[webhook-sink]
+        GW -- "/api /v1 /health" --> API
+        GW -- "everything else" --> WEB
+        API --> PG
+        API --> RD
+        MIG -- "DDL as payflow_migrator" --> PG
+        API -- "signed webhooks" --> SINK
+    end
+    SEC -. "writes" .-> VOL[[secrets volume]]
+    VOL -. "read-only" .-> PG & RD & MIG & API
+```
+
 | Service | Image | Notes |
 |---|---|---|
-| `web` | nginx:stable-alpine | Serves Angular build; proxies `/api`, `/v1`, `/health` to `api` → same-origin cookies. |
-| `api` | built from `src/PayFlow.Api/Dockerfile` (chiseled .NET 10 runtime, non-root) | Applies migrations on startup only in Development; separate `migrate` job otherwise. |
-| `postgres` | postgres:17-alpine | Named volume; init script creates app and migration roles. |
-| `redis` | redis:7.4-alpine | No persistence needed; password protected. |
-| `webhook-sink` | built from `tools/webhook-sink` | Demo receiver with UI listing received/verified events; can be told to fail N times to demo retries. |
+| `secrets` | alpine | One-shot, before every start: generates missing secrets into the `secrets` volume and writes per-service key-per-file config. No network, no capabilities. |
+| `postgres` | postgres:17-alpine | Named volume; password from a file; init script creates the restricted `payflow_app` role. |
+| `redis` | redis:7.4-alpine | No persistence; password from a config file in the secrets volume. |
+| `migrate` | the API image, `--migrate` | One-shot: applies EF Core migrations as `payflow_migrator`; the API starts only after it succeeds. |
+| `api` | built from `src/PayFlow.Api/Dockerfile` (chiseled .NET 10 runtime, non-root, read-only root) | Connects as `payflow_app`; reads secrets from files (`PAYFLOW_SECRETS_DIR`). Applies migrations on startup only in Development. |
+| `web` | built from `web/payflow-dashboard` (nginx-unprivileged) | Serves the Angular build; falls back to `index.html` for client routes. |
+| `gateway` | caddy:2.10-alpine | TLS with its local CA; one origin for the dashboard and its API keeps the session cookie same-site. |
+| `webhook-sink` | built from `tools/webhook-sink` | Demo receiver with a page listing received/verified events; can be told to fail N times to demo retries. |
+| `seed-demo` | built from `tools/demo-seed` (profile `demo`) | On demand: a demo merchant with activity, created through the public APIs. |
+| `k6`, `otel-dashboard` | profiles `load`, `observability` | Load test (TESTING.md) and a trace/metrics viewer. |
+
+All services run with `no-new-privileges`; the ones built here also drop every capability and run
+with a read-only root filesystem (DEPLOYMENT.md §4).
 
 ## 10. Implementation notes (Phase 2)
 
@@ -267,6 +301,12 @@ All workers are `BackgroundService`s inside the API host, safe to run on multipl
 - **Zoneless Angular with signals.** Every data view goes through one `loadable()` helper and the `pf-state` component, so loading, empty and error (with correlation id and retry) look the same everywhere, and a late response never overwrites a newer one.
 - **Refunds from the dashboard** generate one `Idempotency-Key` per dialog and reuse it on every retry. The refund button is shown to merchant users only, matching the API (platform admins cannot refund on a merchant's behalf).
 - **Local preview without trusting the CA.** `npm run start:gateway` serves on `http://localhost:4200` and proxies to the gateway, verifying it against Caddy's root certificate; TLS checks are never disabled.
+
+### Phase 10 notes
+
+- **Secrets are files, generated on first start.** A one-shot `secrets` job owns a Docker volume: a value from `.env` wins, else the stored value is kept, else one is generated. Services get read-only files, never environment variables: the API through ASP.NET Core's key-per-file provider (`PAYFLOW_SECRETS_DIR`, file `ConnectionStrings__PayFlow` is key `ConnectionStrings:PayFlow`), Postgres through `POSTGRES_PASSWORD_FILE`, Redis through a config file. The layout is the one Docker Swarm and Kubernetes secrets mount, so moving off Compose changes where the files come from, not the application. Existing `.env` setups keep working because `.env` still wins.
+- **Demo data through the front door.** `tools/demo-seed` is an HTTP client, not a database script: it signs in with the admin's password and TOTP, accepts an invitation, uses an API key and idempotency keys, so a seeded demo exercises the same validation, state machines, ledger postings and outbox as real use, and cannot produce states the API would not.
+- **Release = proof on a clean machine.** The release workflow starts the tagged commit with no `.env` on a fresh runner and seeds the demo before it publishes any image.
 
 ## 11. Architecture decision log
 
