@@ -246,7 +246,7 @@ with a read-only root filesystem (DEPLOYMENT.md §4).
 
 ## 10. Implementation notes (Phase 2)
 
-- **Versions in use:** .NET SDK 10.0.403 (runtime 10.0.14), EF Core / ASP.NET Core packages 10.0.15, Npgsql EF 10.0.3, Serilog.AspNetCore 10.0.0, FluentValidation 12.2, xUnit v3 4.0, Testcontainers 4.16, Angular CLI 21.2.13; dashboard: Angular 21.2, Angular Material 21.2, ngx-echarts 21 with ECharts 6.1, Vitest 4 with jsdom, axe-core 4.14. .NET 11 is released but is a short-term-support release; PayFlow stays on .NET 10 LTS.
+- **Versions in use:** .NET SDK 10.0.403 (runtime 10.0.14), EF Core / ASP.NET Core packages 10.0.16 (from 10.0.15 in Phase 10, for GHSA-fq9x-gv3c-8fxr and GHSA-47j5-f64q-w7xc), Npgsql EF 10.0.3, Serilog.AspNetCore 10.0.0, FluentValidation 12.2, xUnit v3 4.0, Testcontainers 4.16, Angular CLI 21.2.13; dashboard: Angular 21.2, Angular Material 21.2, ngx-echarts 21 with ECharts 6.1, Vitest 4 with jsdom, axe-core 4.14. .NET 11 is released but is a short-term-support release; PayFlow stays on .NET 10 LTS.
 - **Tests run on Microsoft.Testing.Platform** (`global.json` `test.runner`), as required by xUnit v3 on the .NET 10 SDK.
 - **Startup seeding takes a Postgres advisory lock**, so several API instances starting at once cannot race to create the first PlatformAdmin. The integration tests found this race.
 - **Strict JSON:** unknown request properties are rejected (400) everywhere.
